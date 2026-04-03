@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <limits>
 #include <unordered_map>
 
@@ -18,8 +19,6 @@ static unsigned active_machines = 16;
 namespace {
 unordered_map<TaskId_t, VMId_t> task_to_vm;
 vector<array<unsigned, PRIORITY_LEVELS>> machine_priority_counts;
-array<size_t, PRIORITY_LEVELS> next_vm_index = {0, 0, 0};
-array<size_t, PRIORITY_LEVELS> next_machine_index = {0, 0, 0};
 
 Priority_t GetPriorityForTask(TaskId_t task_id) {
     switch(RequiredSLA(task_id)) {
@@ -57,10 +56,10 @@ CPUPerformance_t TargetPStateForTask(TaskId_t task_id) {
         case HIGH_PRIORITY:
             return P0;
         case MID_PRIORITY:
-            return IsTaskGPUCapable(task_id) ? P1 : P2;
+            return P0;
         case LOW_PRIORITY:
         default:
-            return P2;
+            return P1;
     }
 }
 
@@ -69,22 +68,10 @@ unsigned VmQueueLimit(Priority_t priority) {
         case HIGH_PRIORITY:
             return 1;
         case MID_PRIORITY:
+            return 2;
+        case LOW_PRIORITY:
+        default:
             return 4;
-        case LOW_PRIORITY:
-        default:
-            return 8;
-    }
-}
-
-unsigned MachineTaskLimit(const MachineInfo_t & machine, Priority_t priority) {
-    switch(priority) {
-        case HIGH_PRIORITY:
-            return machine.num_cpus;
-        case MID_PRIORITY:
-            return machine.num_cpus * 2U;
-        case LOW_PRIORITY:
-        default:
-            return machine.num_cpus * 4U;
     }
 }
 
@@ -92,26 +79,80 @@ bool VmHasQueueRoom(VMId_t vm_id, Priority_t priority) {
     return VM_GetInfo(vm_id).active_tasks.size() < VmQueueLimit(priority);
 }
 
-bool MachineHasTaskRoom(MachineId_t machine_id, Priority_t priority) {
-    MachineInfo_t machine = Machine_GetInfo(machine_id);
-    return machine.active_tasks < MachineTaskLimit(machine, priority);
+bool IsMachineActive(const MachineInfo_t & machine) {
+    return machine.active_tasks > 0 || machine.active_vms > 0 || machine.s_state <= S1;
 }
 
-unsigned VmTargetPerMachine(const MachineInfo_t & machine, Priority_t priority) {
+unsigned MachinePerformance(MachineId_t machine_id) {
+    MachineInfo_t machine = Machine_GetInfo(machine_id);
+    return machine.performance.empty() ? 0U : machine.performance[0];
+}
+
+uint64_t VmRemainingWork(VMId_t vm_id) {
+    uint64_t backlog = 0;
+    for(TaskId_t active_task : VM_GetInfo(vm_id).active_tasks)
+        backlog += GetTaskInfo(active_task).remaining_instructions;
+    return backlog;
+}
+
+bool MachineHasHeadroom(MachineId_t machine_id, Priority_t priority) {
+    MachineInfo_t machine = Machine_GetInfo(machine_id);
     switch(priority) {
         case HIGH_PRIORITY:
-            return machine.num_cpus;
+            return machine.active_tasks < machine.num_cpus;
         case MID_PRIORITY:
-            return max(1U, machine.num_cpus / 2U);
+            return machine.active_tasks < machine.num_cpus * 2U;
         case LOW_PRIORITY:
         default:
-            return max(1U, machine.num_cpus / 4U);
+            return machine.active_tasks < machine.num_cpus * 3U;
     }
 }
 
-bool MachineHasVmCapacity(MachineId_t machine_id, Priority_t priority) {
+uint64_t ScoreExistingVm(VMId_t vm_id, TaskId_t task_id, Priority_t priority) {
+    VMInfo_t vm = VM_GetInfo(vm_id);
+    MachineInfo_t machine = Machine_GetInfo(vm.machine_id);
+    uint64_t queue_penalty = static_cast<uint64_t>(vm.active_tasks.size()) * 10000000ULL;
+    uint64_t backlog_penalty = VmRemainingWork(vm_id) / 1000ULL;
+    uint64_t machine_load_penalty = static_cast<uint64_t>(machine.active_tasks) * 2000000ULL;
+    uint64_t memory_penalty =
+        static_cast<uint64_t>(machine.memory_used + GetTaskMemory(task_id)) * 1000ULL / max(1U, machine.memory_size);
+    uint64_t performance_bonus = static_cast<uint64_t>(MachinePerformance(vm.machine_id)) * 500ULL;
+    uint64_t consolidation_bonus = IsMachineActive(machine) ? 12000000ULL : 0ULL;
+    uint64_t score = queue_penalty + backlog_penalty + machine_load_penalty + memory_penalty;
+
+    if(priority == HIGH_PRIORITY)
+        score += queue_penalty * 2ULL;
+    else if(priority == MID_PRIORITY)
+        score += queue_penalty;
+
+    if(score > performance_bonus)
+        score -= performance_bonus;
+    else
+        score = 0ULL;
+
+    return score > consolidation_bonus ? score - consolidation_bonus : 0ULL;
+}
+
+uint64_t ScoreMachineForNewVm(MachineId_t machine_id, TaskId_t task_id, Priority_t priority) {
     MachineInfo_t machine = Machine_GetInfo(machine_id);
-    return machine.active_vms < VmTargetPerMachine(machine, priority);
+    uint64_t machine_load_penalty = static_cast<uint64_t>(machine.active_tasks) * 3000000ULL;
+    uint64_t vm_penalty = static_cast<uint64_t>(machine.active_vms) * 1500000ULL;
+    uint64_t memory_penalty =
+        static_cast<uint64_t>(machine.memory_used + GetTaskMemory(task_id) + VM_MEMORY_OVERHEAD) * 1000ULL /
+        max(1U, machine.memory_size);
+    uint64_t performance_bonus = static_cast<uint64_t>(MachinePerformance(machine_id)) * 1000ULL;
+    uint64_t wake_penalty = IsMachineActive(machine) ? 0ULL : 30000000ULL;
+    uint64_t base_energy_penalty =
+        static_cast<uint64_t>(machine.s_states[machine.s_state]) * 200000ULL +
+        static_cast<uint64_t>(machine.p_states[TargetPStateForTask(task_id)]) * machine.num_cpus * 10000ULL;
+    uint64_t score = machine_load_penalty + vm_penalty + memory_penalty + wake_penalty + base_energy_penalty;
+
+    if(priority == HIGH_PRIORITY && machine.active_tasks >= machine.num_cpus)
+        score += 30000000ULL;
+    if(priority == MID_PRIORITY && machine.active_tasks >= machine.num_cpus * 2U)
+        score += 15000000ULL;
+
+    return score > performance_bonus ? score - performance_bonus : 0ULL;
 }
 
 void ApplyMachinePowerPolicy(MachineId_t machine_id, CPUPerformance_t p_state, MachineState_t idle_state) {
@@ -132,8 +173,6 @@ void Scheduler::Init() {
     vms.clear();
     machines.clear();
     machine_priority_counts.assign(Machine_GetTotal(), {0, 0, 0});
-    next_vm_index = {0, 0, 0};
-    next_machine_index = {0, 0, 0};
 
     active_machines = Machine_GetTotal();
     for(unsigned i = 0; i < active_machines; i++)
@@ -155,46 +194,47 @@ void Scheduler::NewTask(Time_t now, TaskId_t task_id) {
     Priority_t priority = GetPriorityForTask(task_id);
     SetTaskPriority(task_id, priority);
 
-    MachineId_t selected_machine = numeric_limits<MachineId_t>::max();
-    if(!machines.empty()) {
-        for(size_t offset = 0; offset < machines.size(); offset++) {
-            size_t index = (next_machine_index[priority] + offset) % machines.size();
-            MachineId_t machine_id = machines[index];
-            if(!IsMachineCompatibleForTask(machine_id, task_id, GetTaskMemory(task_id) + VM_MEMORY_OVERHEAD))
-                continue;
-            if(!MachineHasTaskRoom(machine_id, priority))
-                continue;
-            if(priority == HIGH_PRIORITY && !MachineHasVmCapacity(machine_id, priority))
-                continue;
+    VMId_t best_vm = 0;
+    uint64_t best_vm_score = numeric_limits<uint64_t>::max();
+    bool found_vm = false;
+    VMId_t fallback_vm = 0;
+    uint64_t fallback_vm_score = numeric_limits<uint64_t>::max();
+    bool found_fallback_vm = false;
+    for(VMId_t vm_id : vms) {
+        if(!IsVmCompatibleForTask(vm_id, task_id))
+            continue;
 
-            selected_machine = machine_id;
-            next_machine_index[priority] = (index + 1) % machines.size();
-            break;
+        uint64_t score = ScoreExistingVm(vm_id, task_id, priority);
+        if(!found_fallback_vm || score < fallback_vm_score) {
+            fallback_vm = vm_id;
+            fallback_vm_score = score;
+            found_fallback_vm = true;
+        }
+
+        if(!VmHasQueueRoom(vm_id, priority))
+            continue;
+        if(!MachineHasHeadroom(VM_GetInfo(vm_id).machine_id, priority))
+            continue;
+
+        if(!found_vm || score < best_vm_score) {
+            best_vm = vm_id;
+            best_vm_score = score;
+            found_vm = true;
         }
     }
 
-    if(selected_machine == numeric_limits<MachineId_t>::max()) {
-        if(!vms.empty()) {
-            for(size_t offset = 0; offset < vms.size(); offset++) {
-                size_t index = (next_vm_index[priority] + offset) % vms.size();
-                VMId_t vm_id = vms[index];
-                if(!IsVmCompatibleForTask(vm_id, task_id))
-                    continue;
-                if(!VmHasQueueRoom(vm_id, priority))
-                    continue;
-                if(!MachineHasTaskRoom(VM_GetInfo(vm_id).machine_id, priority))
-                    continue;
+    MachineId_t selected_machine = numeric_limits<MachineId_t>::max();
+    uint64_t best_machine_score = numeric_limits<uint64_t>::max();
+    for(MachineId_t machine_id : machines) {
+        if(!IsMachineCompatibleForTask(machine_id, task_id, GetTaskMemory(task_id) + VM_MEMORY_OVERHEAD))
+            continue;
+        if(!MachineHasHeadroom(machine_id, priority))
+            continue;
 
-                MachineId_t machine_id = VM_GetInfo(vm_id).machine_id;
-                ApplyMachinePowerPolicy(machine_id, TargetPStateForTask(task_id), S0);
-                VM_AddTask(vm_id, task_id, priority);
-                task_to_vm[task_id] = vm_id;
-                machine_priority_counts[machine_id][priority]++;
-                next_vm_index[priority] = (index + 1) % vms.size();
-                SimOutput("Scheduler::NewTask(): Round-robin assigned task " + to_string(task_id) +
-                          " to existing VM " + to_string(vm_id), 3);
-                return;
-            }
+        uint64_t score = ScoreMachineForNewVm(machine_id, task_id, priority);
+        if(score < best_machine_score) {
+            best_machine_score = score;
+            selected_machine = machine_id;
         }
     }
 
@@ -202,9 +242,35 @@ void Scheduler::NewTask(Time_t now, TaskId_t task_id) {
         for(MachineId_t machine_id : machines) {
             if(!IsMachineCompatibleForTask(machine_id, task_id, GetTaskMemory(task_id) + VM_MEMORY_OVERHEAD))
                 continue;
-            selected_machine = machine_id;
-            break;
+
+            uint64_t score = ScoreMachineForNewVm(machine_id, task_id, priority);
+            if(score < best_machine_score) {
+                best_machine_score = score;
+                selected_machine = machine_id;
+            }
         }
+    }
+
+    if(found_vm && (selected_machine == numeric_limits<MachineId_t>::max() || best_vm_score <= best_machine_score)) {
+        MachineId_t machine_id = VM_GetInfo(best_vm).machine_id;
+        ApplyMachinePowerPolicy(machine_id, TargetPStateForTask(task_id), S0);
+        VM_AddTask(best_vm, task_id, priority);
+        task_to_vm[task_id] = best_vm;
+        machine_priority_counts[machine_id][priority]++;
+        SimOutput("Scheduler::NewTask(): PMapper assigned task " + to_string(task_id) +
+                  " to existing VM " + to_string(best_vm), 3);
+        return;
+    }
+
+    if(selected_machine == numeric_limits<MachineId_t>::max() && found_fallback_vm) {
+        MachineId_t machine_id = VM_GetInfo(fallback_vm).machine_id;
+        ApplyMachinePowerPolicy(machine_id, TargetPStateForTask(task_id), S0);
+        VM_AddTask(fallback_vm, task_id, priority);
+        task_to_vm[task_id] = fallback_vm;
+        machine_priority_counts[machine_id][priority]++;
+        SimOutput("Scheduler::NewTask(): PMapper fallback assigned task " + to_string(task_id) +
+                  " to existing VM " + to_string(fallback_vm), 2);
+        return;
     }
 
     if(selected_machine == numeric_limits<MachineId_t>::max()) {
@@ -216,7 +282,6 @@ void Scheduler::NewTask(Time_t now, TaskId_t task_id) {
     VM_Attach(new_vm, selected_machine);
     ApplyMachinePowerPolicy(selected_machine, TargetPStateForTask(task_id), S0);
     vms.push_back(new_vm);
-    next_vm_index[priority] = vms.size() % max<size_t>(1, vms.size());
 
     VM_AddTask(new_vm, task_id, priority);
     task_to_vm[task_id] = new_vm;
