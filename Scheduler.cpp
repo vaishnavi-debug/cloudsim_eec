@@ -16,6 +16,7 @@ static unsigned activeMachines = 16;
 namespace {
 unordered_map<TaskId_t, VMId_t> taskToVm;
 
+// Assign priority for each SLA level
 Priority_t getPrio(TaskId_t taskId) {
     switch(RequiredSLA(taskId)) {
         case SLA0:
@@ -29,6 +30,7 @@ Priority_t getPrio(TaskId_t taskId) {
     }
 }
 
+// Check if machine works, get first machine
 bool machineFits(MachineId_t machineId, TaskId_t taskId, unsigned extraMem) {
     MachineInfo_t machine = Machine_GetInfo(machineId);
     if(machine.cpu != RequiredCPUType(taskId))
@@ -38,6 +40,7 @@ bool machineFits(MachineId_t machineId, TaskId_t taskId, unsigned extraMem) {
     return machine.memory_used + extraMem <= machine.memory_size;
 }
 
+// Check if a VM can host us
 bool vmFits(VMId_t vmId, TaskId_t taskId) {
     VMInfo_t vm = VM_GetInfo(vmId);
     if(vm.cpu != RequiredCPUType(taskId))
@@ -47,6 +50,7 @@ bool vmFits(VMId_t vmId, TaskId_t taskId) {
     return machineFits(vm.machine_id, taskId, GetTaskMemory(taskId));
 }
 
+// Try to keep queues shorter for higher priority
 unsigned vmLimit(Priority_t prio) {
     switch(prio) {
         case HIGH_PRIORITY:
@@ -59,10 +63,12 @@ unsigned vmLimit(Priority_t prio) {
     }
 }
 
+// Check VM space
 bool vmHasRoom(VMId_t vmId, Priority_t prio) {
     return VM_GetInfo(vmId).active_tasks.size() < vmLimit(prio);
 }
 
+// Assign machine threshold per machine
 bool machineHasRoom(MachineId_t machineId, Priority_t prio) {
     MachineInfo_t machine = Machine_GetInfo(machineId);
     switch(prio) {
@@ -76,11 +82,13 @@ bool machineHasRoom(MachineId_t machineId, Priority_t prio) {
     }
 }
 
+// Num active tasks constitutes machine load
 unsigned machineLoad(MachineId_t machineId) {
     MachineInfo_t machine = Machine_GetInfo(machineId);
     return machine.active_tasks;
 }
 
+// Try getting the first open machine, sort by least busy afterwards
 MachineId_t pickMachine(const vector<MachineId_t> & machines, TaskId_t taskId, Priority_t prio) {
     MachineId_t firstOpen = numeric_limits<MachineId_t>::max();
     MachineId_t leastBusy = numeric_limits<MachineId_t>::max();
@@ -110,6 +118,7 @@ MachineId_t pickMachine(const vector<MachineId_t> & machines, TaskId_t taskId, P
     return leastBusy;
 }
 
+// Choose which VM to host current task
 VMId_t pickVm(const vector<VMId_t> & vms, MachineId_t machineId, TaskId_t taskId, Priority_t prio) {
     VMId_t bestVm = numeric_limits<VMId_t>::max();
     size_t bestQ = numeric_limits<size_t>::max();
@@ -157,12 +166,14 @@ void Scheduler::NewTask(Time_t now, TaskId_t taskId) {
     Priority_t prio = getPrio(taskId);
     SetTaskPriority(taskId, prio);
 
+    // Machine order picked in the most greedy way
     MachineId_t machineId = pickMachine(machines, taskId, prio);
     if(machineId == numeric_limits<MachineId_t>::max()) {
         ThrowException("Scheduler::NewTask(): No compatible machine found for task ", taskId);
         return;
     }
 
+    // Share VM if possible
     VMId_t vmId = pickVm(vms, machineId, taskId, prio);
     if(vmId != numeric_limits<VMId_t>::max()) {
         VM_AddTask(vmId, taskId, prio);
@@ -172,6 +183,7 @@ void Scheduler::NewTask(Time_t now, TaskId_t taskId) {
         return;
     }
 
+    // Open new VM if we can't share
     VMId_t newVm = VM_Create(RequiredVMType(taskId), RequiredCPUType(taskId));
     VM_Attach(newVm, machineId);
     vms.push_back(newVm);
